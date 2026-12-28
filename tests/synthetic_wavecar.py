@@ -20,6 +20,7 @@ def write_synthetic_wavecar(
     occupations: np.ndarray,
     coefficients: np.ndarray,
     n_plane_waves: int | None = None,
+    g_vectors_per_k: list[np.ndarray] | None = None,
     record_length: int = 512,
 ) -> None:
     n_spin = 1
@@ -38,7 +39,10 @@ def write_synthetic_wavecar(
         )
         _write_record(handle, record_length, header)
         for ik, kpoint in enumerate(kpoints):
-            g_vectors = generate_vasp_g_vectors(lattice, kpoint, encut)
+            if g_vectors_per_k is None:
+                g_vectors = generate_vasp_g_vectors(lattice, kpoint, encut)
+            else:
+                g_vectors = g_vectors_per_k[ik]
             band_rows = []
             for ib in range(n_bands):
                 band_rows.extend([energies[ik, ib], 0.0, occupations[ik, ib]])
