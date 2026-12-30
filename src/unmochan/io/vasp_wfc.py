@@ -251,6 +251,10 @@ class WavecarReader:
           wavefunctions with the ordinary complex tags -- so it has to be
           detected here.
 
+        If neither holds, the stored count is taken to fix the sphere
+        (:func:`select_vasp_g_vectors_by_count`), since VASP's ``hbar^2/2m``
+        differs slightly from :data:`HSQDTM` and can move a few cutoff vectors.
+
         For a gamma-only file the stored list is a half sphere.  Which of the
         two half-space conventions was used is a property of the VASP build, not
         of the file, so the reader's ``gamma_half`` (default ``"x"``) is tried
@@ -290,6 +294,23 @@ class WavecarReader:
             return g_full, 1, None
         if n_plane_waves == 2 * n_g:
             return g_full, 2, None
+        # The sphere from HSQDTM can differ from VASP's by a few vectors at the
+        # cutoff.  Fall back to the stored count, which fixes the sphere; for a
+        # spinor file the count is twice the number of G-vectors.
+        by_count: list[tuple[float, int, NDArray[np.int64]]] = []
+        for components in (1, 2):
+            if n_plane_waves % components:
+                continue
+            try:
+                g_count = select_vasp_g_vectors_by_count(
+                    self.header.lattice, kpoint, self.header.encut, n_plane_waves // components
+                )
+            except ValueError:
+                continue
+            by_count.append((abs(g_count.shape[0] - n_g) / n_g, components, g_count))
+        if by_count:
+            _, components, g_count = min(by_count, key=lambda item: item[0])
+            return g_count, components, None
         raise ValueError(
             f"WAVECAR stores {n_plane_waves} coefficients per band but the plane-wave "
             f"basis generated from ENCUT={self.header.encut:g} eV has {n_g} G-vectors "
@@ -422,6 +443,86 @@ def _gamma_half_mask(g_vectors: NDArray[np.int64], convention: str) -> NDArray[n
     )
 
 
+def _scan_sphere(
+    lattice: NDArray[np.float64],
+    kpoint: NDArray[np.float64],
+    encut: float,
+) -> tuple[NDArray[np.int64], NDArray[np.float64]]:
+    """Every ``G`` with ``hbar^2 |k + G|^2 / 2m <= encut``, in VASP scan order.
+
+    Returns the integer vectors and their kinetic energies (eV).  The scan box
+    must contain the whole sphere: along axis ``i`` the bound is
+    ``|n_i| <= (G_max + |k|) |a_i| / (2 pi)``, because ``n_i = (k+G).a_i/(2 pi) - k_i``.
+    Bounding it by ``G_max / |b_i|`` instead is only correct for orthogonal
+    cells; for a hexagonal cell it is short by ``sin 60 deg`` and drops the
+    vectors near the cutoff.
+    """
+
+    lattice_arr = np.asarray(lattice, dtype=float)
+    reciprocal = 2.0 * np.pi * np.linalg.inv(lattice_arr).T
+    k_arr = np.asarray(kpoint, dtype=float)
+    g_max = np.sqrt(float(encut) / HSQDTM) + float(np.linalg.norm(k_arr @ reciprocal))
+    lattice_lengths = np.linalg.norm(lattice_arr, axis=1)
+    max_index = np.ceil(g_max * lattice_lengths / (2.0 * np.pi)).astype(int) + 1
+
+    axis1 = _fft_index_order(int(max_index[0]))
+    axis2 = _fft_index_order(int(max_index[1]))
+    axis3 = _fft_index_order(int(max_index[2]))
+    # ``indexing="ij"`` with the third axis first reproduces VASP's scan order:
+    # n3 outermost, n1 innermost.
+    grid3, grid2, grid1 = np.meshgrid(axis3, axis2, axis1, indexing="ij")
+    vectors = np.stack([grid1.ravel(), grid2.ravel(), grid3.ravel()], axis=1)
+
+    cartesian = (vectors + k_arr) @ reciprocal
+    kinetic = HSQDTM * np.einsum("ij,ij->i", cartesian, cartesian)
+    keep = kinetic <= float(encut) + 1e-10
+    return vectors[keep].astype(np.int64, copy=False), kinetic[keep]
+
+
+def select_vasp_g_vectors_by_count(
+    lattice: NDArray[np.float64],
+    kpoint: NDArray[np.float64],
+    encut: float,
+    n_g: int,
+    *,
+    margin: float = 0.02,
+    tolerance: float = 0.01,
+) -> NDArray[np.int64]:
+    """The ``n_g`` plane waves of lowest ``|k + G|``, in VASP scan order.
+
+    The basis VASP writes is a sphere, so it is fixed by its size alone.  The
+    size is stored per k-point in WAVECAR, while the radius depends on the
+    value of ``hbar^2 / 2m`` the VASP build uses, which differs from
+    :data:`HSQDTM` in the last digits.  Near the cutoff that is enough to move
+    a few vectors in or out of the sphere (seen with VASP 6.4.3: 4 to 12
+    vectors out of ~88 000 in a 114-atom cell, depending on k).  Taking the
+    ``n_g`` innermost vectors avoids depending on the constant.
+
+    Raises ``ValueError`` if the ``n_g``-th and the next vector have the same
+    ``|k + G|`` (the count would split a shell, so the basis is not a sphere)
+    or if the boundary is more than ``tolerance`` (fractional) away from
+    ``encut``.
+    """
+
+    vectors, kinetic = _scan_sphere(lattice, kpoint, (1.0 + margin) * float(encut))
+    if not 0 < n_g < vectors.shape[0]:
+        raise ValueError(
+            f"{n_g} plane waves requested; the sphere of {1.0 + margin:g} x ENCUT holds "
+            f"{vectors.shape[0]}"
+        )
+    order = np.argsort(kinetic, kind="stable")
+    last, first_out = kinetic[order[n_g - 1]], kinetic[order[n_g]]
+    if first_out - last < 1e-6:
+        raise ValueError(f"{n_g} plane waves would split a shell of |k+G| at {last:.6f} eV")
+    if abs(last - float(encut)) > tolerance * float(encut):
+        raise ValueError(
+            f"the {n_g} innermost plane waves reach {last:.3f} eV, more than "
+            f"{100 * tolerance:g}% away from ENCUT={float(encut):g} eV"
+        )
+    # Positions in the scan-ordered list are already in VASP order.
+    return vectors[np.sort(order[:n_g])]
+
+
 def generate_vasp_g_vectors(
     lattice: NDArray[np.float64],
     kpoint: NDArray[np.float64],
@@ -446,23 +547,8 @@ def generate_vasp_g_vectors(
     :func:`unmochan.core.gamma.expand_gamma_half_basis`.
     """
 
-    lattice_arr = np.asarray(lattice, dtype=float)
-    reciprocal = 2.0 * np.pi * np.linalg.inv(lattice_arr).T
-    reciprocal_lengths = np.linalg.norm(reciprocal, axis=1)
-    max_index = np.ceil(np.sqrt(float(encut) / HSQDTM) / reciprocal_lengths).astype(int) + 1
-    k_arr = np.asarray(kpoint, dtype=float)
-
-    axis1 = _fft_index_order(int(max_index[0]))
-    axis2 = _fft_index_order(int(max_index[1]))
-    axis3 = _fft_index_order(int(max_index[2]))
-    # ``indexing="ij"`` with the third axis first reproduces VASP's scan order:
-    # n3 outermost, n1 innermost.
-    grid3, grid2, grid1 = np.meshgrid(axis3, axis2, axis1, indexing="ij")
-    vectors = np.stack([grid1.ravel(), grid2.ravel(), grid3.ravel()], axis=1)
-
-    cartesian = (vectors + k_arr) @ reciprocal
-    kinetic = HSQDTM * np.einsum("ij,ij->i", cartesian, cartesian)
-    keep = kinetic <= float(encut) + 1e-10
+    vectors, kinetic = _scan_sphere(lattice, kpoint, encut)
+    keep = np.ones(vectors.shape[0], dtype=bool)
     if gamma_half is not None:
         keep &= _gamma_half_mask(vectors, gamma_half)
     g_vectors = vectors[keep].astype(np.int64, copy=False)
